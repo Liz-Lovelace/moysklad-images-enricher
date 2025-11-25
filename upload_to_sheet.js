@@ -61,7 +61,7 @@ async function getDownloadableImageLink(href) {
   return response.headers.get('location');
 }
 
-async function getFirstImageForVariant(variantId) {
+async function getAllImagesForVariant(variantId) {
   console.log(`  Fetching images for variant ${variantId}...`);
 
   // Fetch images for this variant
@@ -70,30 +70,69 @@ async function getFirstImageForVariant(variantId) {
 
   if (!imagesData.rows || imagesData.rows.length === 0) {
     console.log(`  No images found for variant ${variantId}`);
-    return null;
+    return [];
   }
 
-  // Get the first image's download link
-  const firstImage = imagesData.rows[0];
-  const downloadLink = await getDownloadableImageLink(firstImage.meta.downloadHref);
+  console.log(`  Found ${imagesData.rows.length} images`);
 
-  console.log(`  Downloading image from ${downloadLink}`);
+  const processedImages = [];
 
-  // Download the image
-  const imageBuffer = await fetch(downloadLink).then(res => res.arrayBuffer());
+  for (let i = 0; i < imagesData.rows.length; i++) {
+    const image = imagesData.rows[i];
 
-  // Upload to S3
-  const filename = `${variantId}-0.jpg`;
-  console.log(`  Uploading to S3 as ${filename}...`);
+    // Extract image ID from meta.href
+    const imageId = image.meta.href.split('/').pop();
 
-  try {
-    const s3Url = await uploadBuffer(filename, Buffer.from(imageBuffer));
-    console.log(`  ✓ Uploaded: ${s3Url}`);
-    return s3Url;
-  } catch (error) {
-    console.error(`  ✗ S3 Upload failed:`, error);
-    throw error;
+    console.log(`  [${i + 1}/${imagesData.rows.length}] Processing image ${imageId}...`);
+
+    // Get download link
+    const downloadLink = await getDownloadableImageLink(image.meta.downloadHref);
+
+    // Download the image
+    const imageBuffer = await fetch(downloadLink).then(res => res.arrayBuffer());
+
+    // Upload to S3
+    const filename = `${imageId}.jpg`;
+
+    try {
+      const s3Url = await uploadBuffer(filename, Buffer.from(imageBuffer));
+      console.log(`    ✓ Uploaded: ${s3Url}`);
+
+      processedImages.push({
+        s3Url,
+        imageId,
+        index: i
+      });
+    } catch (error) {
+      console.error(`    ✗ S3 Upload failed:`, error);
+      throw error;
+    }
   }
+
+  return processedImages;
+}
+
+function extractProductName(product) {
+  // Only use parent product name
+  return product.parentProduct?.name || 'NOT FOUND';
+}
+
+function extractDimensions(product) {
+  // Only use parent product attributes with name "Размер"
+  const sizeAttr = product.parentProduct?.attributes?.find(a => a.name === 'Размер');
+  return sizeAttr ? sizeAttr.value : 'NOT FOUND';
+}
+
+function extractColor(product) {
+  // Get all characteristics starting with "цвет"
+  const colorChars = product.characteristics?.filter(c => c.name.startsWith('цвет')) || [];
+
+  if (colorChars.length === 0) {
+    return 'NOT FOUND';
+  }
+
+  // Join all color values with commas
+  return colorChars.map(c => c.value).join(', ');
 }
 
 async function updateGoogleSheet(rows) {
@@ -111,7 +150,7 @@ async function updateGoogleSheet(rows) {
 
   // Prepare values with header row
   const values = [
-    ['Изображение', 'Название', 'Размеры', 'Цвет', 'Moysklad'],
+    ['Изображение', 'ID изображения', 'Индекс изображения', 'Название', 'Размеры', 'Цвет', 'Moysklad'],
     ...rows
   ];
 
@@ -142,47 +181,51 @@ async function updateGoogleSheet(rows) {
 async function main() {
   console.log('Loading products from products.json...\n');
 
-  // Load the full products data (we need the variant IDs)
-  const products = JSON.parse(await fs.readFile('products.json', 'utf-8'));
+  // Load the full products data
+  const allProducts = JSON.parse(await fs.readFile('products.json', 'utf-8'));
 
-  // Load the prettified data for display values
-  const prettified = JSON.parse(await fs.readFile('products_prettified.json', 'utf-8'));
+  // Filter for article g1014 only
+  const targetProducts = allProducts.filter(p => p.parentProduct?.article === 'g1014');
 
-  // Filter products with images
-  const productsWithImages = products.filter(p => {
-    const imageCount = p.images?.meta?.size || 0;
-    return imageCount > 0;
-  });
-
-  console.log(`Found ${productsWithImages.length} products with images\n`);
+  console.log(`Found ${targetProducts.length} products with article g1014\n`);
 
   const rows = [];
 
-  for (let i = 0; i < productsWithImages.length; i++) {
-    const product = productsWithImages[i];
-    const prettyProduct = prettified[i];
+  for (let i = 0; i < targetProducts.length; i++) {
+    const product = targetProducts[i];
 
-    console.log(`\n[${i + 1}/${productsWithImages.length}] Processing: ${prettyProduct.name} - ${prettyProduct.color}`);
+    const name = extractProductName(product);
+    const dimensions = extractDimensions(product);
+    const color = extractColor(product);
+    const link = product.meta?.uuidHref || null;
+
+    console.log(`\n[${i + 1}/${targetProducts.length}] Processing: ${name} - ${color}`);
+    console.log(`  Dimensions: ${dimensions}`);
+    console.log(`  Link: ${link}`);
 
     try {
-      // Get the first image and upload to S3
-      const imageUrl = await getFirstImageForVariant(product.id);
+      // Get all images and upload to S3
+      const images = await getAllImagesForVariant(product.id);
 
-      if (!imageUrl) {
-        console.log(`  ⚠ Skipping - no image found`);
+      if (images.length === 0) {
+        console.log(`  ⚠ Skipping - no images found`);
         continue;
       }
 
-      // Add row to the sheet
-      rows.push([
-        imageUrl,
-        prettyProduct.name,
-        prettyProduct.dimensions,
-        prettyProduct.color,
-        prettyProduct.link
-      ]);
+      // Add one row per image
+      for (const image of images) {
+        rows.push([
+          image.s3Url,
+          image.imageId,
+          image.index,
+          name,
+          dimensions,
+          color,
+          link
+        ]);
+      }
 
-      console.log(`  ✓ Added to sheet`);
+      console.log(`  ✓ Added ${images.length} rows to sheet`);
     } catch (error) {
       console.error(`  ✗ Error processing product:`, error);
     }
