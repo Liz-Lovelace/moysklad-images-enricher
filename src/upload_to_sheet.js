@@ -100,7 +100,7 @@ async function updateGoogleSheet(rows) {
 
   // Prepare values with header row
   const values = [
-    ['Изображение', 'Индекс', 'Название', 'Размеры', 'Цвет', 'Название файла', 'Moysklad'],
+    ['image', 'index', 'name', 'size', 'color', 'filename', 'Moysklad'],
     ...rows
   ];
 

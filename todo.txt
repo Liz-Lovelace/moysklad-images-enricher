@@ -3,4 +3,3 @@
 - [x] planning step: make a json file that specifies how we're gonna update stuff, with downloaded images for items in the edited-images folder and that checks that everything is in order
 - [x] update the stuff on g1014
 - [x] tell tim about the changes to the table format, in particular filename 
-- try running the figma thing, if works, then remove the s3 parts
