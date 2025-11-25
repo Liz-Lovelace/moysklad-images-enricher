@@ -1,9 +1,8 @@
 import dotenv from 'dotenv';
-import fetch from 'node-fetch';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import mime from 'mime-types';
 import { google } from 'googleapis';
-import fs from 'fs/promises';
+import { getImagesForVariant, downloadImage, fetchProductsInCategories } from './moyskladAPI.js';
 
 dotenv.config();
 
@@ -17,6 +16,7 @@ const s3Client = new S3Client({
   region: 'eu-central-003',
 });
 
+/*
 async function uploadBuffer(filename, buffer) {
   const command = new PutObjectCommand({
     Bucket: process.env.S3_BUCKET_NAME,
@@ -30,81 +30,30 @@ async function uploadBuffer(filename, buffer) {
 
   return `https://${process.env.S3_BUCKET_NAME}.${process.env.S3_DOMAIN}/${filename}`;
 }
+  */
 
-async function moyskladAPI(url) {
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'Authorization': `Bearer ${process.env.API_TOKEN}`,
-      'Accept': 'application/json;charset=utf-8',
-      'Accept-Encoding': 'gzip'
-    }
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
-  }
-
-  return await response.json();
-}
-
-async function getDownloadableImageLink(href) {
-  const response = await fetch(href, {
-    method: 'GET',
-    headers: {
-      'Authorization': `Bearer ${process.env.API_TOKEN}`,
-      'Accept-Encoding': 'gzip'
-    },
-    redirect: 'manual'
-  });
-
-  return response.headers.get('location');
-}
-
-async function getAllImagesForVariant(variantId) {
-  console.log(`  Fetching images for variant ${variantId}...`);
-
-  // Fetch images for this variant
-  const imagesUrl = `https://api.moysklad.ru/api/remap/1.2/entity/variant/${variantId}/images`;
-  const imagesData = await moyskladAPI(imagesUrl);
-
-  if (!imagesData.rows || imagesData.rows.length === 0) {
-    console.log(`  No images found for variant ${variantId}`);
-    return [];
-  }
-
-  console.log(`  Found ${imagesData.rows.length} images`);
-
+async function processImagesForVariant(variantId) {
+  const images = await getImagesForVariant(variantId);
   const processedImages = [];
 
-  for (let i = 0; i < imagesData.rows.length; i++) {
-    const image = imagesData.rows[i];
-
-    // Extract image ID from meta.href
+  for (const image of images) {
     const imageId = image.meta.href.split('/').pop();
-
-    console.log(`  [${i + 1}/${imagesData.rows.length}] Processing image ${imageId}...`);
-
-    // Get download link
-    const downloadLink = await getDownloadableImageLink(image.meta.downloadHref);
-
-    // Download the image
-    const imageBuffer = await fetch(downloadLink).then(res => res.arrayBuffer());
-
-    // Upload to S3
-    const filename = `${imageId}.jpg`;
+    console.log(`  [${image.index + 1}/${images.length}] Processing image ${imageId}...`);
 
     try {
-      const s3Url = await uploadBuffer(filename, Buffer.from(imageBuffer));
-      console.log(`    ✓ Uploaded: ${s3Url}`);
+      // const imageBuffer = await downloadImage(image.meta.downloadHref);
+      // const filename = `${imageId}.jpg`;
+      // const downloadUrl = await uploadBuffer(filename, imageBuffer);
+      const downloadUrl = image.meta.downloadPermanentHref;
+      console.log(`    ✓ Uploaded: ${downloadUrl}`);
 
       processedImages.push({
-        s3Url,
+        downloadUrl,
         imageId,
-        index: i
+        index: image.index
       });
     } catch (error) {
-      console.error(`    ✗ S3 Upload failed:`, error);
+      console.error(`    ✗ Upload failed:`, error);
       throw error;
     }
   }
@@ -114,13 +63,13 @@ async function getAllImagesForVariant(variantId) {
 
 function extractProductName(product) {
   // Only use parent product name
-  return product.parentProduct?.name || 'NOT FOUND';
+  return product.parentProduct?.name || '';
 }
 
 function extractDimensions(product) {
   // Only use parent product attributes with name "Размер"
   const sizeAttr = product.parentProduct?.attributes?.find(a => a.name === 'Размер');
-  return sizeAttr ? sizeAttr.value : 'NOT FOUND';
+  return sizeAttr ? sizeAttr.value : '';
 }
 
 function extractColor(product) {
@@ -128,11 +77,12 @@ function extractColor(product) {
   const colorChars = product.characteristics?.filter(c => c.name.startsWith('цвет')) || [];
 
   if (colorChars.length === 0) {
-    return 'NOT FOUND';
+    return '';
   }
 
-  // Join all color values with commas
-  return colorChars.map(c => c.value).join(', ');
+  // Deduplicate and join all color values with commas
+  const uniqueColors = [...new Set(colorChars.map(c => c.value))];
+  return uniqueColors.join(' / ');
 }
 
 async function updateGoogleSheet(rows) {
@@ -150,7 +100,7 @@ async function updateGoogleSheet(rows) {
 
   // Prepare values with header row
   const values = [
-    ['Изображение', 'ID изображения', 'Индекс изображения', 'Название', 'Размеры', 'Цвет', 'Moysklad'],
+    ['Изображение', 'Индекс', 'Название', 'Размеры', 'Цвет', 'Название файла', 'Moysklad'],
     ...rows
   ];
 
@@ -179,33 +129,31 @@ async function updateGoogleSheet(rows) {
 }
 
 async function main() {
-  console.log('Loading products from products.json...\n');
+  console.log('Fetching products from Moysklad API...\n');
 
-  // Load the full products data
-  const allProducts = JSON.parse(await fs.readFile('products.json', 'utf-8'));
+  // Fetch products from API
+  const allProducts = await fetchProductsInCategories();
 
-  // Filter for article g1014 only
-  const targetProducts = allProducts.filter(p => p.parentProduct?.article === 'g1014');
 
-  console.log(`Found ${targetProducts.length} products with article g1014\n`);
+  console.log(`\nFound ${allProducts.length} products\n`);
 
   const rows = [];
 
-  for (let i = 0; i < targetProducts.length; i++) {
-    const product = targetProducts[i];
+  for (let i = 0; i < allProducts.length; i++) {
+    const product = allProducts[i];
 
     const name = extractProductName(product);
     const dimensions = extractDimensions(product);
     const color = extractColor(product);
     const link = product.meta?.uuidHref || null;
 
-    console.log(`\n[${i + 1}/${targetProducts.length}] Processing: ${name} - ${color}`);
+    console.log(`\n[${i + 1}/${allProducts.length}] Processing: ${name} - ${color}`);
     console.log(`  Dimensions: ${dimensions}`);
     console.log(`  Link: ${link}`);
 
     try {
       // Get all images and upload to S3
-      const images = await getAllImagesForVariant(product.id);
+      const images = await processImagesForVariant(product.id);
 
       if (images.length === 0) {
         console.log(`  ⚠ Skipping - no images found`);
@@ -214,13 +162,14 @@ async function main() {
 
       // Add one row per image
       for (const image of images) {
+        const filename = `${product.id}_${image.index}`;
         rows.push([
-          image.s3Url,
-          image.imageId,
+          image.downloadUrl,
           image.index,
           name,
           dimensions,
           color,
+          filename,
           link
         ]);
       }

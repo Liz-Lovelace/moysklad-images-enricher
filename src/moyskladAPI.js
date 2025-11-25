@@ -1,7 +1,5 @@
 import dotenv from 'dotenv';
 import fetch from 'node-fetch';
-import fs from 'fs/promises';
-import path from 'path';
 
 dotenv.config();
 
@@ -11,9 +9,7 @@ const TARGET_CATEGORIES = [
   'Столы/МДФ/Монти'
 ];
 
-const DATA_FILE = path.join(process.cwd(), 'products.json');
-
-async function moyskladAPI(url) {
+export async function moyskladAPI(url) {
   const response = await fetch(url, {
     method: 'GET',
     headers: {
@@ -30,7 +26,7 @@ async function moyskladAPI(url) {
   return await response.json();
 }
 
-async function fetchAllProducts() {
+export async function fetchAllProducts() {
   const limit = 1000;
   let offset = 0;
   const allProducts = [];
@@ -54,7 +50,7 @@ async function fetchAllProducts() {
   return allProducts;
 }
 
-async function fetchAllVariants() {
+export async function fetchAllVariants() {
   const limit = 1000;
   let offset = 0;
   const allVariants = [];
@@ -78,7 +74,7 @@ async function fetchAllVariants() {
   return allVariants;
 }
 
-async function fetchFromAPI() {
+export async function fetchProductsInCategories(categories = TARGET_CATEGORIES) {
   // Fetch all products to build a map
   const allProducts = await fetchAllProducts();
 
@@ -91,7 +87,7 @@ async function fetchFromAPI() {
   // Filter for target categories
   const targetProductIds = new Set();
   allProducts.forEach(product => {
-    if (TARGET_CATEGORIES.includes(product.pathName)) {
+    if (categories.includes(product.pathName)) {
       targetProductIds.add(product.id);
     }
   });
@@ -150,17 +146,82 @@ async function fetchFromAPI() {
   return products;
 }
 
-async function main() {
-  console.log('Fetching products from API...\n');
-  const products = await fetchFromAPI();
+export async function getDownloadableImageLink(href) {
+  const response = await fetch(href, {
+    method: 'GET',
+    headers: {
+      'Authorization': `Bearer ${process.env.API_TOKEN}`,
+      'Accept-Encoding': 'gzip'
+    },
+    redirect: 'manual'
+  });
 
-  console.log(`\n${'='.repeat(60)}`);
-  console.log(`Total variants (products): ${products.length}`);
-  console.log('='.repeat(60));
-
-  // Save to file
-  await fs.writeFile(DATA_FILE, JSON.stringify(products, null, 2), 'utf-8');
-  console.log(`\n✓ Saved ${products.length} products to ${DATA_FILE}`);
+  return response.headers.get('location');
 }
 
-main().catch(console.error);
+export async function getImagesForVariant(variantId) {
+  console.log(`  Fetching images for variant ${variantId}...`);
+
+  const imagesUrl = `https://api.moysklad.ru/api/remap/1.2/entity/variant/${variantId}/images?fields=downloadPermanentHref`;
+  const imagesData = await moyskladAPI(imagesUrl);
+
+  if (!imagesData.rows || imagesData.rows.length === 0) {
+    console.log(`  No images found for variant ${variantId}`);
+    return [];
+  }
+
+  console.log(`  Found ${imagesData.rows.length} images`);
+
+  // Return full API response for each image, with index added
+  return imagesData.rows.map((image, index) => ({
+    ...image,
+    index
+  }));
+}
+
+export async function downloadImage(downloadHref) {
+  const downloadLink = await getDownloadableImageLink(downloadHref);
+  const response = await fetch(downloadLink);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+export async function replaceImagesForVariant(variantId, images) {
+  // Validate input shape
+  if (!Array.isArray(images)) {
+    throw new Error(`Variant ${variantId}: images must be an array`);
+  }
+
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    if (typeof img !== 'object' || img === null) {
+      throw new Error(`Variant ${variantId}, image ${i}: must be an object`);
+    }
+    if (typeof img.filename !== 'string' || !img.filename) {
+      throw new Error(`Variant ${variantId}, image ${i}: filename must be a non-empty string`);
+    }
+    if (typeof img.content !== 'string' || !img.content) {
+      throw new Error(`Variant ${variantId}, image ${i}: content must be a non-empty string (base64)`);
+    }
+  }
+
+  const url = `https://api.moysklad.ru/api/remap/1.2/entity/variant/${variantId}/images`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${process.env.API_TOKEN}`,
+      'Accept': 'application/json;charset=utf-8',
+      'Accept-Encoding': 'gzip',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(images)
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Failed to replace images for variant ${variantId}: ${response.status} ${response.statusText} - ${errorText}`);
+  }
+
+  return await response.json();
+}
+
